@@ -1,0 +1,85 @@
+name: Verify arXiv ranking and summary
+on:
+  workflow_dispatch:
+  push:
+    branches: [main]
+    paths: ['.github/workflows/arxiv-api-smoke.yml']
+
+permissions:
+  contents: read
+
+jobs:
+  verify-models:
+    runs-on: ubuntu-latest
+    timeout-minutes: 12
+    steps:
+      - uses: actions/checkout@v6
+      - uses: astral-sh/setup-uv@v7
+      - name: Verify with arXiv 1706.03762
+        env:
+          OPENAI_API_KEY: ${{ secrets.OPENAI_API_KEY }}
+          OPENAI_API_BASE: ${{ secrets.OPENAI_API_BASE }}
+          CUSTOM_CONFIG: ${{ vars.CUSTOM_CONFIG }}
+        run: |
+          printf '%b\n' "$CUSTOM_CONFIG" > config/custom.yaml
+          uv run --no-dev python - <<'PY'
+          from datetime import datetime, timezone
+          from math import isfinite
+          from pathlib import Path
+
+          from hydra import compose, initialize_config_dir
+          from openai import APIStatusError, OpenAI
+          from zotero_arxiv_daily.protocol import CorpusPaper, Paper
+          from zotero_arxiv_daily.reranker import get_reranker_cls
+
+          paper = Paper(
+              source="arxiv",
+              title="Attention Is All You Need",
+              authors=[],
+              abstract=("The Transformer replaces recurrence and convolution in sequence transduction "
+                        "with attention, improving translation quality and training parallelism."),
+              url="https://arxiv.org/abs/1706.03762",
+          )
+          reference = CorpusPaper(
+              title="Synthetic reference",
+              abstract="Self-attention can model dependencies across sequences in neural translation.",
+              added_date=datetime.now(timezone.utc),
+              paths=[],
+          )
+
+          try:
+              with initialize_config_dir(version_base=None, config_dir=str(Path("config").resolve())):
+                  config = compose(config_name="default")
+          except Exception as error:
+              print(f"Configuration: FAIL ({type(error).__name__})", flush=True)
+              raise SystemExit(1)
+
+          def check(label, verify):
+              try:
+                  verify()
+              except APIStatusError as error:
+                  print(f"{label}: FAIL (HTTP {error.status_code})", flush=True)
+                  return False
+              except Exception as error:
+                  print(f"{label}: FAIL ({type(error).__name__})", flush=True)
+                  return False
+              print(f"{label}: PASS", flush=True)
+              return True
+
+          def verify_ranking():
+              ranked = get_reranker_cls(config.executor.reranker)(config).rerank([paper], [reference])
+              if len(ranked) != 1 or ranked[0].score is None or not isfinite(ranked[0].score):
+                  raise ValueError("Expected a finite ranking score")
+
+          def verify_summary():
+              client = OpenAI(api_key=config.llm.api.key, base_url=config.llm.api.base_url,
+                              timeout=45, max_retries=0)
+              summary = paper._generate_tldr_with_llm(client, config.llm)
+              if not isinstance(summary, str) or not summary.strip():
+                  raise ValueError("Expected a non-empty generated summary")
+
+          ranking_label = "Ranking (Embedding API)" if config.executor.reranker == "api" else "Ranking (no Embedding API)"
+          summary_ok = check("Summary generation", verify_summary)
+          ranking_ok = check(ranking_label, verify_ranking)
+          raise SystemExit(0 if ranking_ok and summary_ok else 1)
+          PY
