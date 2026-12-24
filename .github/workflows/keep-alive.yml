@@ -3,8 +3,8 @@ name: Keep Alive
 on:
   workflow_dispatch:
   schedule:
-    # Run every 30 days at 00:00 UTC to keep the repository active
-    - cron: '0 0 */30 * *'
+    # Mondays at 11:17 Asia/Shanghai (03:17 UTC).
+    - cron: '17 3 * * 1'
 
 jobs:
   keep-alive:
